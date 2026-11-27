@@ -1,0 +1,23 @@
+HUDI v1.0 — Hardware, Update, Download & Install
+© 2026 Fallen
+
+CE FACE HUDI
+------------
+Utilitar nativ ultra-rapid scris în Rust + egui (fără browser ascuns / Electron):
+1. Aplicații & Update-uri:
+   - Scanează unificat aplicațiile instalate (winget + Windows Registry + aplicații GitHub / Fallen).
+   - Actualizează silențios dintr-un click („Update” individual sau „Actualizează tot”), cu opțiune de Pin/Ignoră.
+2. Drivere & Hardware ID:
+   - Scanează instant toate dispozitivele prin Win32 SetupAPI și evidențiază sus orice driver lipsă (Cod 28) sau eroare.
+   - Identifică automat ce piesă este în realitate după Hardware ID (PCI\VEN_..., USB\VID_..., HDAUDIO\..., ACPI\...) folosind bazele globale pci.ids și usb.ids integrate direct în executabil.
+   - Caută opțional drivere noi direct pe serverele Microsoft Update.
+3. Instalare Rapidă (3 cataloage):
+   - Uzuale (winget): instalare silențioasă 1-click sau selecție multiplă.
+   - Aplicațiile mele (Fallen): detectează versiunile locale și verifică release-urile de pe GitHub.
+   - GitHub Gems (+ Repo-uri proprii): ZapFast, ytm-rs, TraceDraw, ArtCraft Launcher, Oculante, FanControl, LocalSend, RustDesk etc. + adăugare orice link GitHub nou și asociere manuală „Alege .exe”.
+4. Specs Calculator:
+   - Procesor, Placă de bază & BIOS, RAM (cu sloturi ocupate/libere și detalii per modul), GPU (VRAM real) & Monitoare (rezoluție + Hz), Stocare + S.M.A.R.T. și copiere rapidă în clipboard.
+
+PORNIRE
+-------
+Rulează direct HUDI.exe (nu necesită instalare și nici .NET Runtime).

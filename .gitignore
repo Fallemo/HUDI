@@ -1,0 +1,7 @@
+/target/
+/.cargo/
+*.pdb
+*.old*.exe
+*.update.tmp
+hudi-config.json
+hudi-selftest.txt
