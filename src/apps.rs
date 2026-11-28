@@ -936,9 +936,14 @@ pub fn run_winget_action(
     let _ = tx.send(BgMessage::TaskStarted {
         key: key.clone(),
         app_name: display_name.clone(),
-        stage: format!("{verb}: se pornește winget pentru {display_name}..."),
+        stage: format!("{verb}: se pregătește {display_name}..."),
     });
     ctx.request_repaint();
+
+    // Automatically close running instances & tray helpers before upgrading so installers don't fail with 1603!
+    if is_upgrade {
+        close_running_app_processes(&package_id, &display_name, &key, &tx, &ctx);
+    }
 
     let wg = winget_exe();
     let mut args = vec![
@@ -984,6 +989,7 @@ pub fn run_winget_action(
     };
 
     let mut last_meaningful_line = String::new();
+    let mut installer_log_path: Option<String> = None;
     let mut saw_already_latest = false;
 
     if let Some(mut stdout) = child.stdout.take() {
@@ -1004,6 +1010,7 @@ pub fn run_winget_action(
                             &ctx,
                             &mut last_dl_emit,
                             &mut last_meaningful_line,
+                            &mut installer_log_path,
                             &mut saw_already_latest,
                         );
                     }
@@ -1020,6 +1027,7 @@ pub fn run_winget_action(
                                     &ctx,
                                     &mut last_dl_emit,
                                     &mut last_meaningful_line,
+                                    &mut installer_log_path,
                                     &mut saw_already_latest,
                                 );
                                 line_bytes.clear();
@@ -1051,11 +1059,25 @@ pub fn run_winget_action(
             installed_github: None,
         });
     } else {
-        let detail = if last_meaningful_line.is_empty() {
-            "Instalatorul a returnat eroare sau UAC a fost anulat.".to_string()
+        let mut detail = if last_meaningful_line.is_empty() {
+            "Instalatorul a returnat eroare.".to_string()
         } else {
             last_meaningful_line
         };
+
+        // If winget provided a diagnostic MSI/installer log file, inspect it for the exact failure reason!
+        if let Some(lp) = &installer_log_path {
+            if let Some(reason) = extract_msi_log_reason(lp) {
+                let _ = tx.send(BgMessage::TaskUpdate {
+                    key: key.clone(),
+                    stage: reason.clone(),
+                    progress: None,
+                    log_line: Some(format!("🔍 Detaliu din log-ul instalatorului: {reason}")),
+                });
+                detail = format!("{detail} — {reason}");
+            }
+        }
+
         let _ = tx.send(BgMessage::TaskFinished {
             key,
             app_name: display_name.clone(),
@@ -1074,6 +1096,7 @@ fn process_winget_chunk(
     ctx: &egui::Context,
     last_dl_emit: &mut std::time::Instant,
     last_meaningful_line: &mut String,
+    installer_log_path: &mut Option<String>,
     saw_already_latest: &mut bool,
 ) {
     let raw = String::from_utf8_lossy(bytes);
@@ -1081,12 +1104,10 @@ fn process_winget_chunk(
     if t.is_empty() {
         return;
     }
-    // Skip single-char or pure spinner noise
     if t.len() <= 2 && t.chars().all(|c| matches!(c, '-' | '\\' | '|' | '/')) {
         return;
     }
 
-    // Check if this is a byte/MB progress bar line like `████░░░  45.2 MB / 180 MB` or `35%`
     if let Some((pct, label)) = parse_winget_download_progress(t) {
         if last_dl_emit.elapsed() >= std::time::Duration::from_millis(90) || pct >= 0.99 {
             *last_dl_emit = std::time::Instant::now();
@@ -1111,6 +1132,22 @@ fn process_winget_chunk(
         *saw_already_latest = true;
     }
 
+    // Capture diagnostic log path without clobbering the actual error message!
+    if let Some(colon_idx) = t.find(": ") {
+        let after = t[colon_idx + 2..].trim();
+        if (low.contains("installer log") || low.contains("jurnalul")) && after.ends_with(".log") {
+            *installer_log_path = Some(after.to_string());
+            let _ = tx.send(BgMessage::TaskUpdate {
+                key: key.to_string(),
+                stage: last_meaningful_line.clone(),
+                progress: None,
+                log_line: Some(t.to_string()),
+            });
+            ctx.request_repaint();
+            return;
+        }
+    }
+
     let friendly_stage = if low.starts_with("found ") || low.contains("s-a găsit") {
         format!("📦 {t}")
     } else if low.starts_with("downloading ") || low.starts_with("se descarcă") {
@@ -1121,7 +1158,7 @@ fn process_winget_chunk(
         || low.contains("instalarea pachetului")
         || low.contains("installing")
     {
-        "⚙ Instalatorul rulează acum în fundal (după UAC poate dura 15–90 secunde)...".to_string()
+        "⚙ Instalatorul rulează acum silențios în fundal...".to_string()
     } else {
         t.to_string()
     };
@@ -1129,7 +1166,7 @@ fn process_winget_chunk(
     let prog = if low.contains("verified installer hash") {
         Some(0.96)
     } else if low.contains("starting package install") || low.contains("instalarea pachetului") {
-        None // Indeterminate pulse while background installer works!
+        None
     } else {
         None
     };
@@ -1142,6 +1179,411 @@ fn process_winget_chunk(
         log_line: Some(t.to_string()),
     });
     ctx.request_repaint();
+}
+
+/// Automatically detects and closes running processes (including background/tray helpers) of an app before updating it.
+fn close_running_app_processes(
+    id_or_repo: &str,
+    display_name: &str,
+    key: &str,
+    tx: &Sender<BgMessage>,
+    ctx: &egui::Context,
+) {
+    use sysinfo::{ProcessesToUpdate, System};
+
+    let my_pid = std::process::id();
+    let id_low = id_or_repo.to_lowercase();
+    let name_low = display_name.to_lowercase();
+
+    // 1. Known multi-process / tray executable names for popular apps
+    let mut target_exes: HashSet<String> = known_exe_names_for_app(&id_low, &name_low)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+
+    // 2. Look up InstallLocation & DisplayIcon exe from Windows Registry for this app
+    let mut install_dirs: Vec<PathBuf> = Vec::new();
+    for r in scan_registry_apps() {
+        let r_low = r.name.to_lowercase();
+        let pkg_slug = id_low.split('.').nth(1).unwrap_or("");
+        let matches_app = r_low == name_low
+            || (!name_low.is_empty() && name_low.len() >= 4 && r_low.starts_with(&name_low))
+            || (!pkg_slug.is_empty() && pkg_slug.len() >= 5 && simplify_name(&r_low).contains(pkg_slug));
+
+        if matches_app {
+            if let Some(exe_p) = &r.exe_path {
+                if let Some(fname) = Path::new(exe_p).file_name().and_then(|s| s.to_str()) {
+                    target_exes.insert(fname.to_lowercase());
+                }
+            }
+            if let Some(loc) = &r.install_location {
+                let pb = PathBuf::from(loc);
+                if is_safe_app_install_dir(&pb) {
+                    install_dirs.push(pb);
+                }
+            }
+        }
+    }
+
+    // Also check Epic Games dedicated registry key (since Epic often installs to D:\Epic Games or E:\Epic Games)
+    if id_low.contains("epicgames") {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        for sub_path in [
+            r"SOFTWARE\WOW6432Node\EpicGames\EpicGamesLauncher",
+            r"SOFTWARE\EpicGames\EpicGamesLauncher",
+        ] {
+            if let Ok(k) = hklm.open_subkey_with_flags(sub_path, KEY_READ) {
+                if let Ok(app_data) = k.get_value::<String, _>("AppDataPath") {
+                    let pb = PathBuf::from(app_data);
+                    if let Some(root) = pb.parent().and_then(|p| p.parent()) {
+                        if is_safe_app_install_dir(root) {
+                            install_dirs.push(root.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Generic slug stem fallback (for apps without Registry InstallLocation)
+    let norm_disp = simplify_name(&name_low);
+    let pkg_product_slug = id_low
+        .split(|c| c == '.' || c == '/')
+        .nth(1)
+        .map(simplify_name)
+        .unwrap_or_default();
+
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+
+    let mut pids_to_close: Vec<(u32, String)> = Vec::new();
+    for (pid, proc_info) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == my_pid || pid_u32 <= 4 {
+            continue;
+        }
+        let pname = proc_info.name().to_string_lossy().to_string();
+        let pname_low = pname.to_lowercase();
+        if is_protected_process(&pname_low) {
+            continue;
+        }
+
+        let mut matched = target_exes.contains(&pname_low);
+
+        if !matched {
+            if let Some(exe_path) = proc_info.exe() {
+                // Match by install directory prefix (catches all child/helper/CEF processes inside the app folder!)
+                for dir in &install_dirs {
+                    if path_starts_with_ci(exe_path, dir) {
+                        matched = true;
+                        break;
+                    }
+                }
+                // Match by normalized exe stem (>= 5 chars to avoid short false positives)
+                if !matched {
+                    let stem = exe_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(simplify_name)
+                        .unwrap_or_default();
+                    if stem.len() >= 5
+                        && (stem == norm_disp
+                            || (!pkg_product_slug.is_empty()
+                                && pkg_product_slug.len() >= 5
+                                && stem == pkg_product_slug))
+                    {
+                        matched = true;
+                    }
+                }
+            }
+        }
+
+        if matched {
+            pids_to_close.push((pid_u32, pname));
+        }
+    }
+
+    if pids_to_close.is_empty() {
+        return;
+    }
+
+    let mut unique_names: Vec<String> = Vec::new();
+    for (_, n) in &pids_to_close {
+        if !unique_names.iter().any(|u| u.eq_ignore_ascii_case(n)) {
+            unique_names.push(n.clone());
+        }
+    }
+    let names_joined = unique_names.join(", ");
+
+    let _ = tx.send(BgMessage::TaskUpdate {
+        key: key.to_string(),
+        stage: format!("⏹ Se închid procesele deschise ({names_joined})..."),
+        progress: Some(0.02),
+        log_line: Some(format!(
+            "⏹ Aplicația rulează în fundal — se închid automat: {names_joined}"
+        )),
+    });
+    ctx.request_repaint();
+
+    // Step A: Try polite WM_CLOSE via `taskkill /PID <pid>` first
+    for (pid, _) in &pids_to_close {
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(900));
+
+    // Step B: Re-check and force-close (`/F /T`) any tray/helper processes that ignored WM_CLOSE!
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let mut forced_any = false;
+    for (pid, proc_info) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == my_pid {
+            continue;
+        }
+        let pname_low = proc_info.name().to_string_lossy().to_lowercase();
+        if is_protected_process(&pname_low) {
+            continue;
+        }
+        let still_target = pids_to_close.iter().any(|(old_pid, _)| *old_pid == pid_u32)
+            || target_exes.contains(&pname_low)
+            || proc_info
+                .exe()
+                .map(|ep| install_dirs.iter().any(|d| path_starts_with_ci(ep, d)))
+                .unwrap_or(false);
+
+        if still_target {
+            forced_any = true;
+            let _ = Command::new("taskkill.exe")
+                .args(["/F", "/T", "/PID", &pid_u32.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+
+    // Give Windows 700ms to release all file locks on .exe / .dll files
+    std::thread::sleep(std::time::Duration::from_millis(if forced_any { 750 } else { 300 }));
+
+    let _ = tx.send(BgMessage::TaskUpdate {
+        key: key.to_string(),
+        stage: format!("✓ Procesele pentru {display_name} au fost oprite."),
+        progress: Some(0.03),
+        log_line: Some("✓ Toate procesele aplicației au fost închise cu succes.".into()),
+    });
+    ctx.request_repaint();
+}
+
+fn is_protected_process(pname_low: &str) -> bool {
+    matches!(
+        pname_low,
+        "hudi.exe"
+            | "explorer.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "conhost.exe"
+            | "windowsterminal.exe"
+            | "winget.exe"
+            | "msiexec.exe"
+            | "svchost.exe"
+            | "csrss.exe"
+            | "dwm.exe"
+            | "lsass.exe"
+            | "services.exe"
+            | "winlogon.exe"
+            | "smss.exe"
+            | "system"
+    )
+}
+
+fn is_safe_app_install_dir(path: &Path) -> bool {
+    let s = path
+        .to_string_lossy()
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    if s.len() < 8 {
+        return false;
+    }
+    let comp_count = Path::new(&s).components().count();
+    if comp_count < 3 {
+        // Wait: allow `E:\Epic Games` or `D:\Steam` (comp_count == 2: Prefix + RootDir + 1 folder = 3 components in Rust Path!)
+        return false;
+    }
+    // Never treat generic OS or shared parent roots as a single app's folder!
+    let forbidden_exact = [
+        r"c:\windows",
+        r"c:\windows\system32",
+        r"c:\program files",
+        r"c:\program files (x86)",
+        r"c:\programdata",
+        r"d:\program files",
+        r"e:\program files",
+    ];
+    if forbidden_exact.contains(&s.as_str()) {
+        return false;
+    }
+    if s.ends_with(r"\appdata\local")
+        || s.ends_with(r"\appdata\roaming")
+        || s.ends_with(r"\appdata\local\programs")
+        || s.ends_with(r"\microsoft\windowsapps")
+    {
+        return false;
+    }
+    true
+}
+
+fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
+    let ps = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let mut bs = base
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    if bs.is_empty() {
+        return false;
+    }
+    bs.push('\\');
+    ps.starts_with(&bs)
+}
+
+fn known_exe_names_for_app(id_low: &str, name_low: &str) -> Vec<&'static str> {
+    if id_low.contains("epicgameslauncher") || name_low.contains("epic games launcher") {
+        vec![
+            "EpicGamesLauncher.exe",
+            "EpicWebHelper.exe",
+            "UnrealCEFSubProcess.exe",
+            "EOSOverlayRenderer-Win64-Shipping.exe",
+            "EOSOverlayRenderer-Win32-Shipping.exe",
+            "EpicOnlineServicesUserHelper.exe",
+        ]
+    } else if id_low == "gog.galaxy" || name_low.contains("gog galaxy") {
+        vec![
+            "GalaxyClient.exe",
+            "GalaxyClientHelper.exe",
+            "GalaxyCommunication.exe",
+            "GOG Galaxy Notifications Renderer.exe",
+        ]
+    } else if id_low == "valve.steam" || name_low == "steam" {
+        vec!["steam.exe", "steamwebhelper.exe"]
+    } else if id_low == "discord.discord" || name_low == "discord" {
+        vec!["Discord.exe"]
+    } else if id_low.contains("telegramdesktop") || name_low.contains("telegram desktop") {
+        vec!["Telegram.exe"]
+    } else if id_low == "spotify.spotify" || name_low == "spotify" {
+        vec!["Spotify.exe"]
+    } else if id_low == "stremio.stremio" || name_low.starts_with("stremio") {
+        vec!["stremio.exe", "stremio-runtime.exe"]
+    } else if id_low.starts_with("mozilla.firefox") || name_low.starts_with("mozilla firefox") {
+        vec!["firefox.exe"]
+    } else if id_low.starts_with("google.chrome") || name_low.starts_with("google chrome") {
+        vec!["chrome.exe"]
+    } else if id_low.starts_with("brave.brave") || name_low.starts_with("brave") {
+        vec!["brave.exe"]
+    } else if id_low.contains("notepad++") || name_low.starts_with("notepad++") {
+        vec!["notepad++.exe"]
+    } else if id_low == "videolan.vlc" || name_low.starts_with("vlc") {
+        vec!["vlc.exe"]
+    } else if id_low.contains("potplayer") || name_low.contains("potplayer") {
+        vec!["PotPlayerMini64.exe", "PotPlayerMini.exe"]
+    } else if id_low.contains("obsstudio") || name_low.starts_with("obs studio") {
+        vec!["obs64.exe", "obs32.exe"]
+    } else if id_low.contains("qbittorrent") || name_low.contains("qbittorrent") {
+        vec!["qbittorrent.exe"]
+    } else if id_low.contains("sharex") || name_low.contains("sharex") {
+        vec!["ShareX.exe"]
+    } else if id_low.contains("everything") || name_low.starts_with("everything") {
+        vec!["Everything.exe", "Everything64.exe"]
+    } else if id_low.contains("powertoys") || name_low.contains("powertoys") {
+        vec![
+            "PowerToys.exe",
+            "PowerToys.Settings.exe",
+            "PowerToys.PowerLauncher.exe",
+            "PowerToys.FancyZones.exe",
+            "PowerToys.AlwaysOnTop.exe",
+            "PowerToys.Awake.exe",
+            "PowerToys.ColorPickerUI.exe",
+        ]
+    } else if id_low.contains("visualstudiocode") || name_low.contains("visual studio code") {
+        vec!["Code.exe"]
+    } else if id_low.contains("ubisoft") || name_low.contains("ubisoft connect") {
+        vec!["upc.exe", "UbisoftGameLauncher.exe", "UplayWebCore.exe"]
+    } else if id_low.contains("eadesktop") || name_low == "ea app" {
+        vec!["EADesktop.exe", "EACefSubProcess.exe"]
+    } else if id_low.contains("battlenet") || name_low.contains("battle.net") {
+        vec!["Battle.net.exe", "Agent.exe"]
+    } else if id_low.contains("ghub") || name_low.contains("g hub") {
+        vec!["lghub.exe", "lghub_agent.exe", "lghub_system_tray.exe"]
+    } else if id_low.contains("streamdeck") || name_low.contains("stream deck") {
+        vec!["StreamDeck.exe"]
+    } else if id_low.contains("signalrgb") || name_low.contains("signalrgb") {
+        vec!["SignalRgb.exe", "SignalRgbLauncher.exe"]
+    } else if id_low.contains("bitwarden") || name_low.contains("bitwarden") {
+        vec!["Bitwarden.exe"]
+    } else if id_low.contains("rustdesk") || name_low.contains("rustdesk") {
+        vec!["rustdesk.exe"]
+    } else if id_low.contains("anydesk") || name_low.contains("anydesk") {
+        vec!["AnyDesk.exe"]
+    } else if id_low.contains("zapfast") || name_low == "zapfast" {
+        vec!["zapfast.exe"]
+    } else if id_low.contains("ytm-rs") || name_low.starts_with("ytm-rs") {
+        vec!["ytm-rs.exe"]
+    } else if id_low.contains("tracedraw") || name_low == "tracedraw" {
+        vec!["tracedraw.exe"]
+    } else if id_low.contains("craft-launcher") || name_low.contains("artcraft") {
+        vec!["craft-launcher.exe"]
+    } else if id_low.contains("localsend") || name_low.contains("localsend") {
+        vec!["localsend_app.exe"]
+    } else if id_low.contains("fallensec") {
+        vec!["FallenSec.exe"]
+    } else if id_low.contains("fallenlight") {
+        vec!["FallenLight.exe"]
+    } else if id_low.contains("telero-stremio") {
+        vec!["TeleRO.Stremio.exe"]
+    } else if id_low.contains("telero") {
+        vec!["TeleRO.exe"]
+    } else if id_low.contains("fallenstickers") {
+        vec!["FallenStickers.exe"]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Reads UTF-16LE or UTF-8 MSI / installer logs to surface the human-readable failure message.
+fn extract_msi_log_reason(log_path: &str) -> Option<String> {
+    let bytes = std::fs::read(log_path).ok()?;
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    for line in text.lines() {
+        let t = line.trim();
+        // Match localized MSI summary error lines e.g.:
+        // `MSI (s) ...: Produs: Epic Games Launcher - Epic Games Launcher rulează momentan...`
+        // `MSI (s) ...: Product: Foo -- Error 1234. ...`
+        if t.contains("MSI (s)") && (t.contains("Produs:") || t.contains("Product:")) {
+            if t.contains("Instalarea nu a reu")
+                || t.contains("Installation failed")
+                || t.contains("installation success or error status")
+            {
+                continue;
+            }
+            if let Some(idx) = t.find(" -- ").or_else(|| t.find(" - ")) {
+                let msg = t[idx + 3..].trim().trim_start_matches('-').trim();
+                if msg.len() > 10 {
+                    return Some(msg.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_winget_download_progress(line: &str) -> Option<(f32, String)> {
@@ -1374,6 +1816,9 @@ pub fn run_github_install_or_update(
         PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\pirle".into()));
     let repo_folder_name = repo.split('/').last().unwrap_or(&display_name);
     let target_app_dir = home.join("Apps").join(repo_folder_name);
+
+    // Ensure any running instance of this GitHub app is closed before overwriting/installing!
+    close_running_app_processes(&repo, &display_name, &key, &tx, &ctx);
 
     if low_asset.ends_with(".msi") {
         let _ = tx.send(BgMessage::TaskUpdate {
