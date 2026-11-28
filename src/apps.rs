@@ -154,6 +154,8 @@ pub fn scan_all_apps_and_updates(cfg: AppConfig, tx: Sender<BgMessage>, ctx: egu
     }
 
     // 4c. Detect local Fallen apps + Tracked/Apps-folder/Registry GitHub apps & attach latest GitHub release!
+    let mut local_github_apps: HashMap<String, (String, Option<String>, Option<String>)> =
+        HashMap::new();
     for item in fallen_cat.iter().chain(gems_cat.iter()) {
         if let CatalogSource::GitHub {
             repo,
@@ -169,6 +171,10 @@ pub fn scan_all_apps_and_updates(cfg: AppConfig, tx: Sender<BgMessage>, ctx: egu
                 &cfg,
                 &reg_apps,
             ) {
+                local_github_apps.insert(
+                    repo.to_lowercase(),
+                    (local_ver.clone(), loc_dir.clone(), exe_p.clone()),
+                );
                 let rel = gh_releases.get(&repo.to_lowercase());
                 let avail = rel.and_then(|r| {
                     if is_newer_version(&local_ver, &r.tag_name) {
@@ -213,6 +219,7 @@ pub fn scan_all_apps_and_updates(cfg: AppConfig, tx: Sender<BgMessage>, ctx: egu
         installed: list,
         registry_apps: reg_apps,
         github_releases: gh_releases,
+        local_github_apps,
         winget_installed_ids: winget_all_ids,
     });
 }

@@ -87,6 +87,7 @@ pub struct HudiApp {
     registry_apps: Vec<InstalledApp>,
     winget_installed_ids: HashSet<String>,
     github_releases: HashMap<String, GithubReleaseInfo>,
+    local_github_cache: HashMap<String, (String, Option<String>, Option<String>)>,
     updates_search: String,
     updates_filter: UpdateFilter,
 
@@ -147,6 +148,7 @@ impl HudiApp {
             registry_apps: scan_registry_apps(),
             winget_installed_ids: HashSet::new(),
             github_releases: HashMap::new(),
+            local_github_cache: HashMap::new(),
             updates_search: String::new(),
             updates_filter: UpdateFilter::UpdatesOnly,
             drivers: Vec::new(),
@@ -354,9 +356,11 @@ impl HudiApp {
                     installed,
                     registry_apps,
                     github_releases,
+                    local_github_apps,
                     winget_installed_ids,
                 } => {
                     self.registry_apps = registry_apps;
+                    self.local_github_cache = local_github_apps;
                     self.scanning_apps = false;
                     let upd_count = installed
                         .iter()
@@ -480,6 +484,14 @@ impl HudiApp {
                     });
                     self.status_line = message;
                     if let Some(tracked) = installed_github {
+                        self.local_github_cache.insert(
+                            tracked.repo.to_lowercase(),
+                            (
+                                tracked.installed_version.clone(),
+                                tracked.install_dir.clone(),
+                                tracked.exe_path.clone(),
+                            ),
+                        );
                         self.cfg
                             .tracked_github
                             .insert(tracked.repo.to_lowercase(), tracked);
@@ -2163,17 +2175,10 @@ impl HudiApp {
                 }
                 CatalogSource::GitHub {
                     repo,
-                    local_folder_hint,
-                    exe_hint,
+                    local_folder_hint: _,
+                    exe_hint: _,
                 } => {
-                    let local_info = detect_local_github_app(
-                        repo,
-                        &item.name,
-                        local_folder_hint.as_deref(),
-                        exe_hint.as_deref(),
-                        &self.cfg,
-                        &self.registry_apps,
-                    );
+                    let local_info = self.local_github_cache.get(&repo.to_lowercase()).cloned();
                     let rel = self.github_releases.get(&repo.to_lowercase()).cloned();
                     let is_busy = self.busy_tasks.contains(&item.key);
 
@@ -2331,12 +2336,17 @@ impl HudiApp {
                                         .unwrap_or_else(|| "1.0".into())
                                 });
                                 let dir = picked.parent().map(|p| p.to_string_lossy().to_string());
+                                let exe_str = picked.to_string_lossy().to_string();
+                                self.local_github_cache.insert(
+                                    repo.to_lowercase(),
+                                    (ver.clone(), dir.clone(), Some(exe_str.clone())),
+                                );
                                 self.cfg.tracked_github.insert(
                                     repo.to_lowercase(),
                                     TrackedGithubApp {
                                         repo: repo.clone(),
                                         installed_version: ver.clone(),
-                                        exe_path: Some(picked.to_string_lossy().to_string()),
+                                        exe_path: Some(exe_str),
                                         install_dir: dir,
                                     },
                                 );

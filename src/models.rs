@@ -498,6 +498,7 @@ pub enum BgMessage {
         installed: Vec<InstalledApp>,
         registry_apps: Vec<InstalledApp>,
         github_releases: HashMap<String, GithubReleaseInfo>,
+        local_github_apps: HashMap<String, (String, Option<String>, Option<String>)>,
         winget_installed_ids: HashSet<String>,
     },
     SingleGithubRelease(String, Option<GithubReleaseInfo>),
