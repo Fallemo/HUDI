@@ -1,7 +1,7 @@
 use crate::apps::{
-    detect_local_github_app, fetch_single_github_release, is_winget_catalog_installed,
-    normalize_github_repo_input, read_exe_file_version, run_github_install_or_update,
-    run_winget_action, scan_all_apps_and_updates, scan_registry_apps,
+    fetch_single_github_release, is_winget_catalog_installed, normalize_github_repo_input,
+    read_exe_file_version, run_github_install_or_update, run_winget_action, run_winget_uninstall,
+    scan_all_apps_and_updates, scan_registry_apps,
 };
 use crate::catalog::{build_common_catalog, build_fallen_catalog, build_github_gems_catalog};
 use crate::drivers::{check_windows_update_drivers, scan_drivers};
@@ -22,7 +22,7 @@ use egui::{
     Align, Color32, ColorImage, CursorIcon, FontId, Frame, Id, Layout, Margin, RichText, Rounding,
     ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -52,6 +52,39 @@ struct FinishedTaskUi {
     elapsed_secs: u64,
 }
 
+#[derive(Clone)]
+enum QueuedTask {
+    WingetInstall {
+        pkg_id: String,
+        name: String,
+    },
+    WingetUpgrade {
+        pkg_id: String,
+        name: String,
+    },
+    WingetUninstall {
+        pkg_id: String,
+        name: String,
+    },
+    GithubInstallOrUpdate {
+        repo: String,
+        name: String,
+        rel: Option<GithubReleaseInfo>,
+    },
+}
+
+impl QueuedTask {
+    fn key(&self) -> String {
+        match self {
+            QueuedTask::WingetInstall { pkg_id, .. } | QueuedTask::WingetUpgrade { pkg_id, .. } => {
+                format!("winget:{pkg_id}")
+            }
+            QueuedTask::WingetUninstall { pkg_id, .. } => format!("uninstall:{pkg_id}"),
+            QueuedTask::GithubInstallOrUpdate { repo, .. } => format!("gh:{repo}"),
+        }
+    }
+}
+
 pub struct HudiApp {
     cfg: AppConfig,
     applied_theme: Option<AppTheme>,
@@ -68,11 +101,13 @@ pub struct HudiApp {
     scanning_specs: bool,
     scanning_wu_drivers: bool,
     busy_tasks: HashSet<String>,
+    pending_queue: VecDeque<QueuedTask>,
     active_tasks: HashMap<String, ActiveTaskUi>,
     session_results: HashMap<String, (bool, String)>,
     last_finished: Option<FinishedTaskUi>,
     task_logs: Vec<String>,
     show_log_drawer: bool,
+    confirm_uninstall: Option<(String, f64)>,
 
     // Self-updater state
     checking_self_update: bool,
@@ -134,11 +169,13 @@ impl HudiApp {
             scanning_specs: false,
             scanning_wu_drivers: false,
             busy_tasks: HashSet::new(),
+            pending_queue: VecDeque::new(),
             active_tasks: HashMap::new(),
             session_results: HashMap::new(),
             last_finished: None,
             task_logs: Vec::new(),
             show_log_drawer: false,
+            confirm_uninstall: None,
             checking_self_update: false,
             installing_self_update: false,
             self_update: None,
@@ -498,7 +535,11 @@ impl HudiApp {
                         self.cfg.save();
                     }
                     if success {
-                        if let Some(pkg) = key.strip_prefix("winget:") {
+                        if let Some(pkg) = key.strip_prefix("uninstall:") {
+                            self.winget_installed_ids.remove(&pkg.to_lowercase());
+                            self.installed_apps
+                                .retain(|a| !a.id.eq_ignore_ascii_case(pkg));
+                        } else if let Some(pkg) = key.strip_prefix("winget:") {
                             self.winget_installed_ids.insert(pkg.to_lowercase());
                             for app in &mut self.installed_apps {
                                 if app.id.eq_ignore_ascii_case(pkg) {
@@ -522,6 +563,8 @@ impl HudiApp {
                             }
                         }
                     }
+                    // Advance sequential queue to the next waiting task!
+                    self.pump_task_queue(ctx);
                     ctx.request_repaint();
                 }
             }
@@ -1313,6 +1356,53 @@ impl HudiApp {
                     }
 
                     if !is_busy && (app.has_update() || is_pinned) {
+                        // Inline 2-click Uninstall button next to Pin/Ignore (for winget packages)
+                        if app.source == AppSource::Winget {
+                            let now = ctx.input(|i| i.time);
+                            let armed = self
+                                .confirm_uninstall
+                                .as_ref()
+                                .map(|(id, until)| id == &app.id && now < *until)
+                                .unwrap_or(false);
+                            if armed {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                            }
+                            let un_lbl = if armed {
+                                self.tr("Sigur? (Click)", "Sure? (Click)")
+                            } else {
+                                "Uninstall"
+                            };
+                            let un_btn = egui::Button::new(
+                                RichText::new(un_lbl).size(11.5).color(if armed {
+                                    Color32::WHITE
+                                } else {
+                                    pal.red_err
+                                }),
+                            )
+                            .fill(if armed { pal.red_err } else { pal.red_dim });
+                            if ui
+                                .add(un_btn)
+                                .on_hover_text(self.tr(
+                                    "Dezinstalează silențios această aplicație (click de 2 ori pentru confirmare)",
+                                    "Silently uninstall this application (click twice to confirm)",
+                                ))
+                                .clicked()
+                            {
+                                if armed {
+                                    self.confirm_uninstall = None;
+                                    self.enqueue_task(
+                                        QueuedTask::WingetUninstall {
+                                            pkg_id: app.id.clone(),
+                                            name: app.name.clone(),
+                                        },
+                                        ctx,
+                                    );
+                                } else {
+                                    self.confirm_uninstall = Some((app.id.clone(), now + 4.0));
+                                }
+                            }
+                        }
+
                         let pin_lbl = if is_pinned {
                             self.tr("Deblochează", "Unpin")
                         } else {
@@ -1390,33 +1480,71 @@ impl HudiApp {
         ui.add_space(4.0);
     }
 
+    fn enqueue_task(&mut self, task: QueuedTask, ctx: &egui::Context) {
+        let key = task.key();
+        if self.busy_tasks.iter().any(|b| b.eq_ignore_ascii_case(&key)) {
+            return;
+        }
+        self.busy_tasks.insert(key);
+        self.pending_queue.push_back(task);
+        self.pump_task_queue(ctx);
+    }
+
+    fn pump_task_queue(&mut self, ctx: &egui::Context) {
+        if !self.active_tasks.is_empty() {
+            return;
+        }
+        let Some(next) = self.pending_queue.pop_front() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        match next {
+            QueuedTask::WingetInstall { pkg_id, name } => {
+                std::thread::spawn(move || {
+                    run_winget_action(pkg_id, name, false, tx, ctx_c);
+                });
+            }
+            QueuedTask::WingetUpgrade { pkg_id, name } => {
+                std::thread::spawn(move || {
+                    run_winget_action(pkg_id, name, true, tx, ctx_c);
+                });
+            }
+            QueuedTask::WingetUninstall { pkg_id, name } => {
+                std::thread::spawn(move || {
+                    run_winget_uninstall(pkg_id, name, tx, ctx_c);
+                });
+            }
+            QueuedTask::GithubInstallOrUpdate { repo, name, rel } => {
+                std::thread::spawn(move || {
+                    run_github_install_or_update(repo, name, rel, tx, ctx_c);
+                });
+            }
+        }
+    }
+
     fn launch_app_update(&mut self, app: &InstalledApp, ctx: &egui::Context) {
         match app.source {
             AppSource::Winget => {
-                let key = format!("winget:{}", app.id);
-                if self.busy_tasks.insert(key) {
-                    let pkg = app.id.clone();
-                    let name = app.name.clone();
-                    let tx = self.tx.clone();
-                    let ctx_c = ctx.clone();
-                    std::thread::spawn(move || {
-                        run_winget_action(pkg, name, true, tx, ctx_c);
-                    });
-                }
+                self.enqueue_task(
+                    QueuedTask::WingetUpgrade {
+                        pkg_id: app.id.clone(),
+                        name: app.name.clone(),
+                    },
+                    ctx,
+                );
             }
             AppSource::GitHub => {
                 if let Some(repo) = &app.github_repo {
-                    let key = format!("gh:{repo}");
-                    if self.busy_tasks.insert(key) {
-                        let r = repo.clone();
-                        let name = app.name.clone();
-                        let rel = self.github_releases.get(&r.to_lowercase()).cloned();
-                        let tx = self.tx.clone();
-                        let ctx_c = ctx.clone();
-                        std::thread::spawn(move || {
-                            run_github_install_or_update(r, name, rel, tx, ctx_c);
-                        });
-                    }
+                    let rel = self.github_releases.get(&repo.to_lowercase()).cloned();
+                    self.enqueue_task(
+                        QueuedTask::GithubInstallOrUpdate {
+                            repo: repo.clone(),
+                            name: app.name.clone(),
+                            rel,
+                        },
+                        ctx,
+                    );
                 }
             }
             AppSource::Registry => {}
@@ -2430,7 +2558,9 @@ impl HudiApp {
                     let secs = act.started_at.elapsed().as_secs();
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        let title = if active_count > 1 {
+                        let title = if !self.pending_queue.is_empty() {
+                            format!("{} (+{} în coadă)", act.app_name, self.pending_queue.len())
+                        } else if active_count > 1 {
                             format!("{} (+{} în coadă)", act.app_name, active_count - 1)
                         } else {
                             act.app_name.clone()

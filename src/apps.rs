@@ -1149,6 +1149,139 @@ pub fn run_winget_action(
     ctx.request_repaint();
 }
 
+pub fn run_winget_uninstall(
+    package_id: String,
+    display_name: String,
+    tx: Sender<BgMessage>,
+    ctx: egui::Context,
+) {
+    use std::process::Stdio;
+
+    let key = format!("uninstall:{package_id}");
+    let _ = tx.send(BgMessage::TaskStarted {
+        key: key.clone(),
+        app_name: display_name.clone(),
+        stage: format!("Dezinstalare: se pregătește {display_name}..."),
+    });
+    ctx.request_repaint();
+
+    close_running_app_processes(&package_id, &display_name, &key, &tx, &ctx);
+
+    let wg = winget_exe();
+    let args = vec![
+        "uninstall",
+        "--id",
+        &package_id,
+        "-e",
+        "--silent",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ];
+
+    let _ = tx.send(BgMessage::TaskUpdate {
+        key: key.clone(),
+        stage: format!("🗑 Dezinstalare silențioasă pentru {display_name}..."),
+        progress: None,
+        log_line: Some(format!("$ winget {}", args.join(" "))),
+    });
+
+    let mut child = match Command::new(&wg)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(BgMessage::TaskFinished {
+                key,
+                app_name: display_name,
+                success: false,
+                message: format!("✗ Eroare lansare winget uninstall: {e}"),
+                installed_github: None,
+            });
+            ctx.request_repaint();
+            return;
+        }
+    };
+
+    let mut last_line = String::new();
+    let mut log_path: Option<String> = None;
+    let mut dummy_latest = false;
+    let mut dummy_admin = false;
+    let mut dummy_tech = false;
+
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut raw_buf = [0u8; 1024];
+        let mut line_bytes = Vec::with_capacity(256);
+        let mut last_dl = std::time::Instant::now();
+        loop {
+            match stdout.read(&mut raw_buf) {
+                Ok(0) => {
+                    if !line_bytes.is_empty() {
+                        process_winget_chunk(
+                            &line_bytes,
+                            &key,
+                            &tx,
+                            &ctx,
+                            &mut last_dl,
+                            &mut last_line,
+                            &mut log_path,
+                            &mut dummy_latest,
+                            &mut dummy_admin,
+                            &mut dummy_tech,
+                        );
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    for &b in &raw_buf[..n] {
+                        if b == b'\r' || b == b'\n' {
+                            if !line_bytes.is_empty() {
+                                process_winget_chunk(
+                                    &line_bytes,
+                                    &key,
+                                    &tx,
+                                    &ctx,
+                                    &mut last_dl,
+                                    &mut last_line,
+                                    &mut log_path,
+                                    &mut dummy_latest,
+                                    &mut dummy_admin,
+                                    &mut dummy_tech,
+                                );
+                                line_bytes.clear();
+                            }
+                        } else {
+                            line_bytes.push(b);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    let msg = if ok {
+        format!("✓ {display_name} a fost dezinstalat cu succes.")
+    } else if last_line.is_empty() {
+        format!("✗ Dezinstalarea pentru {display_name} a eșuat.")
+    } else {
+        format!("✗ {display_name}: {last_line}")
+    };
+
+    let _ = tx.send(BgMessage::TaskFinished {
+        key,
+        app_name: display_name,
+        success: ok,
+        message: msg,
+        installed_github: None,
+    });
+    ctx.request_repaint();
+}
+
 fn process_winget_chunk(
     bytes: &[u8],
     key: &str,

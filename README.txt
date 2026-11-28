@@ -1,4 +1,4 @@
-HUDI v1.1.2 - Hardware, Update, Download & Install
+HUDI v1.2.0 - Hardware, Update, Download & Install
 (c) 2026 Fallen - https://github.com/Fallemo/HUDI
 ==================================================
 
