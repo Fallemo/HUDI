@@ -2971,14 +2971,119 @@ impl HudiApp {
                     spec_section_card(
                         &mut cols[0],
                         pal,
-                        self.tr("SISTEM & REȚEA", "SYSTEM & NETWORK"),
+                        self.tr(
+                            "PLATFORMĂ & SECURITATE (WIN 11 / ANTI-CHEAT)",
+                            "PLATFORM & SECURITY (WIN 11 / ANTI-CHEAT)",
+                        ),
                         |ui| {
-                            ui.label(
-                                RichText::new(&s.os_name)
-                                    .size(14.5)
-                                    .strong()
-                                    .color(pal.text_primary),
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+                                if !s.bios_mode.is_empty() {
+                                    let is_uefi = s.bios_mode.eq_ignore_ascii_case("UEFI");
+                                    draw_badge(
+                                        ui,
+                                        &format!("BIOS: {}", s.bios_mode),
+                                        if is_uefi { pal.green_dim } else { pal.amber_dim },
+                                        if is_uefi { pal.green_ok } else { pal.amber_warn },
+                                    );
+                                }
+
+                                if let Some(sb) = s.secure_boot {
+                                    draw_badge(
+                                        ui,
+                                        if sb { "Secure Boot: ON" } else { "Secure Boot: OFF" },
+                                        if sb { pal.green_dim } else { pal.amber_dim },
+                                        if sb { pal.green_ok } else { pal.amber_warn },
+                                    );
+                                }
+
+                                if let Some(tpm) = s.tpm_ready {
+                                    let lbl = if !s.tpm_version.is_empty() {
+                                        format!("TPM {}", s.tpm_version)
+                                    } else if tpm {
+                                        "TPM: ON".to_string()
+                                    } else {
+                                        "TPM: OFF".to_string()
+                                    };
+                                    draw_badge(
+                                        ui,
+                                        &lbl,
+                                        if tpm { pal.green_dim } else { pal.amber_dim },
+                                        if tpm { pal.green_ok } else { pal.amber_warn },
+                                    );
+                                }
+
+                                if let Some(virt) = s.virtualization_on {
+                                    draw_badge(
+                                        ui,
+                                        if virt {
+                                            self.tr("Virtualizare: ON", "Virtualization: ON")
+                                        } else {
+                                            self.tr("Virtualizare: OFF", "Virtualization: OFF")
+                                        },
+                                        if virt { pal.green_dim } else { pal.bg_subtle },
+                                        if virt { pal.green_ok } else { pal.text_secondary },
+                                    );
+                                }
+
+                                if let Some(hvci) = s.hvci_on {
+                                    draw_badge(
+                                        ui,
+                                        if hvci {
+                                            "Core Isolation (HVCI): ON"
+                                        } else {
+                                            "Core Isolation (HVCI): OFF"
+                                        },
+                                        if hvci { pal.green_dim } else { pal.bg_subtle },
+                                        if hvci { pal.green_ok } else { pal.text_secondary },
+                                    );
+                                }
+
+                                if let Some(bl) = s.bitlocker_c_on {
+                                    draw_badge(
+                                        ui,
+                                        if bl { "BitLocker C:: ON" } else { "BitLocker C:: OFF" },
+                                        if bl { pal.green_dim } else { pal.bg_subtle },
+                                        if bl { pal.green_ok } else { pal.text_secondary },
+                                    );
+                                }
+
+                                if let Some(hags) = s.hags_on {
+                                    draw_badge(
+                                        ui,
+                                        if hags { "HAGS: ON" } else { "HAGS: OFF" },
+                                        if hags { pal.accent_dim } else { pal.bg_subtle },
+                                        if hags { pal.accent_hover } else { pal.text_secondary },
+                                    );
+                                }
+                            });
+                        },
+                    );
+
+                    cols[0].add_space(10.0);
+
+                    spec_section_card(
+                        &mut cols[0],
+                        pal,
+                        self.tr("SISTEM & PORNIRE", "SYSTEM & BOOT"),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&s.os_name)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                if s.pending_reboot {
+                                    draw_badge(
+                                        ui,
+                                        self.tr("⚠ Repornire necesară", "⚠ Pending Reboot"),
+                                        pal.amber_dim,
+                                        pal.amber_warn,
+                                    );
+                                }
+                            });
                             ui.add_space(4.0);
                             spec_kv(ui, pal, "Build", &s.os_build);
                             spec_kv(
@@ -2988,16 +3093,58 @@ impl HudiApp {
                                 &s.computer_name,
                             );
                             if !s.os_install_date.is_empty() {
+                                let installed_val = if !s.os_age_str.is_empty() {
+                                    format!("{} ({})", s.os_install_date, s.os_age_str)
+                                } else {
+                                    s.os_install_date.clone()
+                                };
                                 spec_kv(
                                     ui,
                                     pal,
                                     self.tr("Data instalării OS", "OS Install Date"),
-                                    &s.os_install_date,
+                                    &installed_val,
+                                );
+                            }
+                            if !s.last_boot_str.is_empty() {
+                                spec_kv(
+                                    ui,
+                                    pal,
+                                    self.tr("Ultimul restart", "Last Restart"),
+                                    &s.last_boot_str,
                                 );
                             }
                             spec_kv(ui, pal, "Uptime", &s.uptime);
-                            if !s.local_ip.is_empty() {
-                                spec_kv(ui, pal, "IPv4 Local", &s.local_ip);
+                            if let Some(fs) = s.fast_startup_on {
+                                spec_kv(
+                                    ui,
+                                    pal,
+                                    "Fast Startup",
+                                    if fs {
+                                        self.tr("Activ (ON)", "Enabled (ON)")
+                                    } else {
+                                        self.tr("Dezactivat (OFF)", "Disabled (OFF)")
+                                    },
+                                );
+                            }
+                            if !s.power_plan.is_empty() {
+                                spec_kv(
+                                    ui,
+                                    pal,
+                                    self.tr("Plan de energie", "Power Plan"),
+                                    &s.power_plan,
+                                );
+                            }
+                            if let Some(act) = s.windows_activated {
+                                spec_kv(
+                                    ui,
+                                    pal,
+                                    self.tr("Activare Windows", "Windows Activation"),
+                                    if act {
+                                        self.tr("Activat (Licențiat)", "Activated (Licensed)")
+                                    } else {
+                                        self.tr("Neactivat", "Not Activated")
+                                    },
+                                );
                             }
                         },
                     );
@@ -3123,7 +3270,7 @@ impl HudiApp {
                         self.tr("STOCARE & SĂNĂTATE S.M.A.R.T.", "STORAGE & S.M.A.R.T."),
                         |ui| {
                             for d in &s.physical_disks {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(format!(
                                             "{} ({:.0} GB)",
@@ -3142,6 +3289,54 @@ impl HudiApp {
                                         if ok { pal.green_ok } else { pal.amber_warn },
                                     );
                                 });
+
+                                if d.temp_c.is_some()
+                                    || d.wear_pct.is_some()
+                                    || d.power_on_hours.is_some()
+                                {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        if let Some(t) = d.temp_c {
+                                            let (bg, fg) = if t >= 65 {
+                                                (pal.red_dim, pal.red_err)
+                                            } else if t >= 52 {
+                                                (pal.amber_dim, pal.amber_warn)
+                                            } else {
+                                                (pal.green_dim, pal.green_ok)
+                                            };
+                                            draw_badge(ui, &format!("🌡 {}°C", t), bg, fg);
+                                        }
+                                        if let Some(w) = d.wear_pct {
+                                            let life = 100u32.saturating_sub(w);
+                                            let (bg, fg) = if life <= 20 {
+                                                (pal.red_dim, pal.red_err)
+                                            } else if life <= 50 {
+                                                (pal.amber_dim, pal.amber_warn)
+                                            } else {
+                                                (pal.green_dim, pal.green_ok)
+                                            };
+                                            draw_badge(
+                                                ui,
+                                                &format!(
+                                                    "{}% {}",
+                                                    life,
+                                                    self.tr("viață", "life")
+                                                ),
+                                                bg,
+                                                fg,
+                                            );
+                                        }
+                                        if let Some(hrs) = d.power_on_hours {
+                                            draw_badge(
+                                                ui,
+                                                &format!("⏱ {} h", hrs),
+                                                pal.bg_subtle,
+                                                pal.text_secondary,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
                             }
 
                             if !s.volumes.is_empty() {
@@ -3186,6 +3381,98 @@ impl HudiApp {
                             }
                         },
                     );
+
+                    cols[1].add_space(10.0);
+
+                    spec_section_card(
+                        &mut cols[1],
+                        pal,
+                        self.tr("REȚEA", "NETWORK"),
+                        |ui| {
+                            if !s.net_adapter.is_empty() || !s.net_link_speed.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    if !s.net_adapter.is_empty() {
+                                        ui.label(
+                                            RichText::new(&s.net_adapter)
+                                                .size(14.0)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                        );
+                                    }
+                                    if !s.net_link_speed.is_empty() {
+                                        draw_badge(
+                                            ui,
+                                            &s.net_link_speed,
+                                            pal.accent_dim,
+                                            pal.accent_hover,
+                                        );
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                            if !s.local_ip.is_empty() {
+                                spec_kv(ui, pal, "IPv4 Local", &s.local_ip);
+                            }
+                            if !s.gateway.is_empty() {
+                                spec_kv(ui, pal, "Gateway", &s.gateway);
+                            }
+                            if !s.dns_servers.is_empty() {
+                                spec_kv(ui, pal, "DNS", &s.dns_servers);
+                            }
+                            if !s.mac_address.is_empty() {
+                                spec_kv(ui, pal, "MAC", &s.mac_address);
+                            }
+                        },
+                    );
+
+                    if let Some(b) = &s.battery {
+                        cols[1].add_space(10.0);
+                        spec_section_card(
+                            &mut cols[1],
+                            pal,
+                            self.tr("BATERIE", "BATTERY"),
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}%", b.charge_pct))
+                                            .size(15.0)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    );
+                                    if !b.status.is_empty() {
+                                        draw_badge(ui, &b.status, pal.bg_subtle, pal.text_secondary);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                let pct_ratio = (b.charge_pct as f32 / 100.0).clamp(0.0, 1.0);
+                                let bar_col = if b.charge_pct <= 20 {
+                                    pal.red_err
+                                } else if b.charge_pct <= 45 {
+                                    pal.amber_warn
+                                } else {
+                                    pal.green_ok
+                                };
+                                draw_usage_bar(ui, pal, pct_ratio, bar_col);
+                                ui.add_space(4.0);
+                                if let Some(h) = b.health_pct {
+                                    spec_kv(
+                                        ui,
+                                        pal,
+                                        self.tr("Sănătate baterie", "Battery Health"),
+                                        &format!("{}%", h),
+                                    );
+                                }
+                                if let Some(c) = b.cycles {
+                                    spec_kv(
+                                        ui,
+                                        pal,
+                                        self.tr("Cicluri încărcare", "Cycle Count"),
+                                        &c.to_string(),
+                                    );
+                                }
+                            },
+                        );
+                    }
                 });
             });
     }

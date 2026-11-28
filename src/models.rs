@@ -273,6 +273,17 @@ pub struct DiskSpec {
     pub media_type: String,
     pub health: String,
     pub size_gb: f64,
+    pub temp_c: Option<i32>,
+    pub wear_pct: Option<u32>,
+    pub power_on_hours: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BatterySpec {
+    pub charge_pct: u32,
+    pub health_pct: Option<u32>,
+    pub cycles: Option<u32>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -298,8 +309,31 @@ pub struct PcSpecs {
     pub os_name: String,
     pub os_build: String,
     pub os_install_date: String,
+    pub os_age_str: String,
+    pub last_boot_str: String,
     pub uptime: String,
+    pub pending_reboot: bool,
+    pub fast_startup_on: Option<bool>,
+    pub power_plan: String,
+    pub windows_activated: Option<bool>,
+
+    // Network
+    pub net_adapter: String,
+    pub net_link_speed: String,
     pub local_ip: String,
+    pub gateway: String,
+    pub dns_servers: String,
+    pub mac_address: String,
+
+    // Platform & Security (Anti-Cheat / Win11)
+    pub bios_mode: String,
+    pub secure_boot: Option<bool>,
+    pub tpm_ready: Option<bool>,
+    pub tpm_version: String,
+    pub virtualization_on: Option<bool>,
+    pub hvci_on: Option<bool>,
+    pub bitlocker_c_on: Option<bool>,
+    pub hags_on: Option<bool>,
 
     pub cpu_name: String,
     pub cpu_cores: usize,
@@ -325,6 +359,7 @@ pub struct PcSpecs {
     pub monitors: Vec<MonitorSpec>,
     pub physical_disks: Vec<DiskSpec>,
     pub volumes: Vec<VolumeSpec>,
+    pub battery: Option<BatterySpec>,
 }
 
 impl PcSpecs {
@@ -332,6 +367,30 @@ impl PcSpecs {
         let mut out = String::new();
         out.push_str(&format!("=== HUDI PC Specs ({}) ===\n", self.computer_name));
         out.push_str(&format!("OS: {} (Build {})\n", self.os_name, self.os_build));
+        if !self.os_install_date.is_empty() {
+            out.push_str(&format!(
+                "OS Installed: {} ({})\n",
+                self.os_install_date, self.os_age_str
+            ));
+        }
+        if !self.last_boot_str.is_empty() {
+            out.push_str(&format!(
+                "Last Restart: {} (Uptime: {})\n",
+                self.last_boot_str, self.uptime
+            ));
+        }
+        out.push_str(&format!(
+            "Platform: {} | Secure Boot: {} | TPM: {} | HVCI: {} | HAGS: {}\n",
+            if self.bios_mode.is_empty() { "N/A" } else { &self.bios_mode },
+            fmt_opt_bool(self.secure_boot),
+            if self.tpm_ready == Some(true) {
+                if self.tpm_version.is_empty() { "ON" } else { &self.tpm_version }
+            } else {
+                fmt_opt_bool(self.tpm_ready)
+            },
+            fmt_opt_bool(self.hvci_on),
+            fmt_opt_bool(self.hags_on),
+        ));
         out.push_str(&format!(
             "CPU: {} ({}C / {}T)\n",
             self.cpu_name, self.cpu_cores, self.cpu_threads
@@ -371,9 +430,38 @@ impl PcSpecs {
             ));
         }
         for d in &self.physical_disks {
+            let mut extra = Vec::new();
+            if let Some(t) = d.temp_c {
+                extra.push(format!("{t}°C"));
+            }
+            if let Some(w) = d.wear_pct {
+                extra.push(format!("{}% life", 100u32.saturating_sub(w)));
+            }
+            if let Some(h) = d.power_on_hours {
+                extra.push(format!("{h}h"));
+            }
+            let suffix = if extra.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", extra.join(" · "))
+            };
             out.push_str(&format!(
-                "Disk: {} ({:.0} GB · {} · {})\n",
-                d.model, d.size_gb, d.media_type, d.health
+                "Disk: {} ({:.0} GB · {} · {}{})\n",
+                d.model, d.size_gb, d.media_type, d.health, suffix
+            ));
+        }
+        if !self.net_adapter.is_empty() {
+            out.push_str(&format!(
+                "Network: {} ({}) · IP {} · DNS {}\n",
+                self.net_adapter, self.net_link_speed, self.local_ip, self.dns_servers
+            ));
+        }
+        if let Some(b) = &self.battery {
+            out.push_str(&format!(
+                "Battery: {}% ({}) · Health: {}%\n",
+                b.charge_pct,
+                b.status,
+                b.health_pct.map(|v| v.to_string()).unwrap_or_else(|| "N/A".into())
             ));
         }
         for v in &self.volumes {
@@ -383,6 +471,14 @@ impl PcSpecs {
             ));
         }
         out
+    }
+}
+
+fn fmt_opt_bool(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "ON",
+        Some(false) => "OFF",
+        None => "N/A",
     }
 }
 

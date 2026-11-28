@@ -1,4 +1,6 @@
-use crate::models::{DiskSpec, GpuSpec, MonitorSpec, PcSpecs, RamStickSpec, VolumeSpec};
+use crate::models::{
+    BatterySpec, DiskSpec, GpuSpec, MonitorSpec, PcSpecs, RamStickSpec, VolumeSpec,
+};
 use serde::Deserialize;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -15,14 +17,13 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub fn collect_specs() -> PcSpecs {
     let mut specs = PcSpecs::default();
 
-    // 1. Fast native sysinfo (CPU, RAM, OS, Volumes)
+    // 1. Fast native sysinfo (CPU, RAM, OS, Volumes, Uptime)
     let mut sys = System::new_all();
     std::thread::sleep(std::time::Duration::from_millis(90));
     sys.refresh_cpu_usage();
 
     specs.computer_name = System::host_name().unwrap_or_else(|| "PC".to_string());
-    let os_ver = System::long_os_version().unwrap_or_else(|| "Windows".to_string());
-    specs.os_name = os_ver;
+    specs.os_name = System::long_os_version().unwrap_or_else(|| "Windows".to_string());
     specs.os_build = System::kernel_version().unwrap_or_default();
 
     let up_secs = System::uptime();
@@ -65,7 +66,7 @@ pub fn collect_specs() -> PcSpecs {
         });
     }
 
-    // 2. Instant Registry read for BIOS, Motherboard, and Windows DisplayVersion/InstallDate
+    // 2. Instant Registry reads: BIOS, OS Install Date & Age, Pending Reboot, Fast Startup, Secure Boot, HVCI, HAGS
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     if let Ok(bios) = hklm.open_subkey_with_flags(r"HARDWARE\DESCRIPTION\System\BIOS", KEY_READ) {
         specs.board_vendor = bios.get_value("BaseBoardManufacturer").unwrap_or_default();
@@ -87,14 +88,76 @@ pub fn collect_specs() -> PcSpecs {
             }
         }
         if let Ok(install_ts) = cv.get_value::<u32, _>("InstallDate") {
-            specs.os_install_date = unix_to_ymd(install_ts as u64);
+            let ts = install_ts as u64;
+            specs.os_install_date = unix_to_ymd(ts);
+            specs.os_age_str = format_age_from_unix(ts);
+        }
+    }
+
+    // Pending Reboot check (Windows Update / CBS)
+    let wu_reboot = hklm
+        .open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+            KEY_READ,
+        )
+        .is_ok();
+    let cbs_reboot = hklm
+        .open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+            KEY_READ,
+        )
+        .is_ok();
+    specs.pending_reboot = wu_reboot || cbs_reboot;
+
+    // Fast Startup (HiberbootEnabled)
+    if let Ok(pwr) = hklm.open_subkey_with_flags(
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+        KEY_READ,
+    ) {
+        if let Ok(v) = pwr.get_value::<u32, _>("HiberbootEnabled") {
+            specs.fast_startup_on = Some(v == 1);
+        }
+    }
+
+    // Secure Boot & UEFI Mode
+    if let Ok(sb) = hklm.open_subkey_with_flags(
+        r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+        KEY_READ,
+    ) {
+        specs.bios_mode = "UEFI".into();
+        if let Ok(v) = sb.get_value::<u32, _>("UEFISecureBootEnabled") {
+            specs.secure_boot = Some(v == 1);
+        }
+    } else {
+        specs.bios_mode = "Legacy / CSM".into();
+        specs.secure_boot = Some(false);
+    }
+
+    // Core Isolation / Memory Integrity (HVCI)
+    if let Ok(hvci) = hklm.open_subkey_with_flags(
+        r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+        KEY_READ,
+    ) {
+        if let Ok(v) = hvci.get_value::<u32, _>("Enabled") {
+            specs.hvci_on = Some(v == 1);
+        }
+    } else {
+        specs.hvci_on = Some(false);
+    }
+
+    // Hardware-Accelerated GPU Scheduling (HAGS)
+    if let Ok(gd) =
+        hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", KEY_READ)
+    {
+        if let Ok(v) = gd.get_value::<u32, _>("HwSchMode") {
+            specs.hags_on = Some(v == 2);
         }
     }
 
     // 3. Instant Win32 EnumDisplayDevices + EnumDisplaySettings for active monitors & refresh rates
     specs.monitors = read_active_monitors();
 
-    // 4. Single fast PowerShell CIM snapshot for SMBIOS RAM sticks/slots, GPU VRAM, Physical Disks S.M.A.R.T., and Local IP
+    // 4. Single fast PowerShell CIM snapshot for SMBIOS RAM, GPU VRAM, NVMe SMART, Security, Network, Power Plan & Battery
     enrich_with_cim(&mut specs);
 
     specs
@@ -160,7 +223,6 @@ fn utf16_z(buf: &[u16]) -> String {
 
 fn unix_to_ymd(secs: u64) -> String {
     let days = (secs / 86400) as i64;
-    // Howard Hinnant civil-from-days algorithm
     let z = days + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = (z - era * 146097) as u64;
@@ -174,6 +236,42 @@ fn unix_to_ymd(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+fn format_age_from_unix(install_ts: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(install_ts);
+    if now <= install_ts {
+        return "azi".into();
+    }
+    let total_days = (now - install_ts) / 86400;
+    let years = total_days / 365;
+    let rem_days = total_days % 365;
+    let months = rem_days / 30;
+    let days = rem_days % 30;
+
+    if years > 0 && months > 0 {
+        format!(
+            "{} {}, {} {}",
+            years,
+            if years == 1 { "an" } else { "ani" },
+            months,
+            if months == 1 { "lună" } else { "luni" }
+        )
+    } else if years > 0 {
+        format!("{} {}", years, if years == 1 { "an" } else { "ani" })
+    } else if months > 0 {
+        format!(
+            "{} {}, {} zile",
+            months,
+            if months == 1 { "lună" } else { "luni" },
+            days
+        )
+    } else {
+        format!("{total_days} zile")
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct CimPayload {
     #[serde(default)]
@@ -185,7 +283,33 @@ struct CimPayload {
     #[serde(default)]
     disks: Vec<CimDisk>,
     #[serde(default)]
+    last_boot: String,
+    #[serde(default)]
+    power_plan: String,
+    #[serde(default)]
+    activated: Option<bool>,
+    #[serde(default)]
+    tpm_ready: Option<bool>,
+    #[serde(default)]
+    tpm_ver: String,
+    #[serde(default)]
+    virt_on: Option<bool>,
+    #[serde(default)]
+    bitlocker_c: Option<bool>,
+    #[serde(default)]
+    net_adapter: String,
+    #[serde(default)]
+    net_speed: String,
+    #[serde(default)]
     ip: String,
+    #[serde(default)]
+    gateway: String,
+    #[serde(default)]
+    dns: String,
+    #[serde(default)]
+    mac: String,
+    #[serde(default)]
+    battery: Option<CimBattery>,
 }
 
 #[derive(Deserialize)]
@@ -210,10 +334,20 @@ struct CimDisk {
     media: String,
     health: String,
     size_gb: f64,
+    temp_c: Option<i32>,
+    wear_pct: Option<u32>,
+    hours: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CimBattery {
+    charge_pct: u32,
+    health_pct: Option<u32>,
+    cycles: Option<u32>,
+    status: String,
 }
 
 fn enrich_with_cim(specs: &mut PcSpecs) {
-    // Also check real GPU VRAM from Registry (qwMemorySize handles >4GB GPUs accurately, unlike Win32_VideoController AdapterRAM!)
     let mut reg_vram: Vec<(String, f64)> = Vec::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     if let Ok(disp_cls) = hklm.open_subkey_with_flags(
@@ -238,6 +372,10 @@ fn enrich_with_cim(specs: &mut PcSpecs) {
     let ps = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+$os = Get-CimInstance Win32_OperatingSystem
+$lastBoot = if ($os.LastBootUpTime) { $os.LastBootUpTime.ToString('dd.MM.yyyy HH:mm') } else { '' }
+
 $arr = Get-CimInstance Win32_PhysicalMemoryArray | Select-Object -First 1
 $slots = if ($arr) { [int]$arr.MemoryDevices } else { 0 }
 $sticks = @(Get-CimInstance Win32_PhysicalMemory | ForEach-Object {
@@ -249,6 +387,7 @@ $sticks = @(Get-CimInstance Win32_PhysicalMemory | ForEach-Object {
         part = ([string]$_.PartNumber).Trim()
     }
 })
+
 $gpus = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Remote|Basic Display' } | ForEach-Object {
     [PSCustomObject]@{
         name = ([string]$_.Name).Trim()
@@ -256,21 +395,84 @@ $gpus = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmat
         drv = ([string]$_.DriverVersion).Trim()
     }
 })
+
 $disks = @(Get-PhysicalDisk | ForEach-Object {
+    $rc = $_ | Get-StorageReliabilityCounter
+    $temp = if ($rc -and $rc.Temperature -gt 0) { [int]$rc.Temperature } else { $null }
+    $wear = if ($rc -and $null -ne $rc.Wear) { [int]$rc.Wear } else { $null }
+    $hrs  = if ($rc -and $rc.PowerOnHours -gt 0) { [uint64]$rc.PowerOnHours } else { $null }
     [PSCustomObject]@{
         model = ([string]$_.FriendlyName).Trim()
         media = [string]$_.MediaType
         health = [string]$_.HealthStatus
         size_gb = [math]::Round($_.Size / 1GB, 0)
+        temp_c = $temp
+        wear_pct = $wear
+        hours = $hrs
     }
 })
-$ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254*' } | Select-Object -First 1 -ExpandProperty IPAddress)
+
+$pwrOut = (powercfg /getactivescheme) -join ' '
+$pwrPlan = if ($pwrOut -match '\(([^)]+)\)') { $matches[1].Trim() } else { '' }
+
+$lic = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' and PartialProductKey is not null" | Select-Object -First 1
+$activated = if ($lic) { $lic.LicenseStatus -eq 1 } else { $null }
+
+$tpmObj = Get-CimInstance -Namespace root\cimv2\security\microsofttpm -ClassName Win32_Tpm
+$tpmReady = if ($tpmObj) { [bool]($tpmObj.IsEnabled_InitialValue -and $tpmObj.IsActivated_InitialValue) } else { $false }
+$tpmVer = if ($tpmObj -and $tpmObj.SpecVersion) { ($tpmObj.SpecVersion -split ',')[0].Trim() } else { '' }
+
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$virtOn = if ($cpu) { [bool]$cpu.VirtualizationFirmwareEnabled } else { $null }
+
+$bl = Get-CimInstance -Namespace root\cimv2\security\microsoftvolumeencryption -ClassName Win32_EncryptableVolume -Filter "DriveLetter='C:'"
+$blOn = if ($bl) { $bl.ProtectionStatus -eq 1 } else { $false }
+
+$cfgNet = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1
+$netAdapter = if ($cfgNet) { [string]$cfgNet.NetAdapter.InterfaceDescription } else { '' }
+$netSpeed = if ($cfgNet) { [string]$cfgNet.NetAdapter.LinkSpeed } else { '' }
+$ip = if ($cfgNet -and $cfgNet.IPv4Address) { [string]$cfgNet.IPv4Address[0].IPAddress } else { '' }
+$gw = if ($cfgNet -and $cfgNet.IPv4DefaultGateway) { [string]$cfgNet.IPv4DefaultGateway[0].NextHop } else { '' }
+$dns = if ($cfgNet -and $cfgNet.DNSServer) { (($cfgNet.DNSServer | Where-Object { $_.AddressFamily -eq 2 }).ServerAddresses | Select-Object -First 2) -join ', ' } else { '' }
+$mac = if ($cfgNet) { [string]$cfgNet.NetAdapter.MacAddress } else { '' }
+
+$bat = Get-CimInstance Win32_Battery | Select-Object -First 1
+$batObj = $null
+if ($bat) {
+    $stat = Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData | Select-Object -First 1
+    $full = Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity | Select-Object -First 1
+    $cyc  = Get-CimInstance -Namespace root\wmi -ClassName BatteryCycleCount | Select-Object -First 1
+    $healthPct = if ($stat -and $full -and $stat.DesignedCapacity -gt 0) {
+        [int][math]::Min(100, [math]::Round(($full.FullChargedCapacity / $stat.DesignedCapacity) * 100))
+    } else { $null }
+    $stText = switch ([int]$bat.BatteryStatus) { 2 { 'Charging / AC' } 1 { 'On Battery' } default { 'AC Power' } }
+    $batObj = [PSCustomObject]@{
+        charge_pct = [int]$bat.EstimatedChargeRemaining
+        health_pct = $healthPct
+        cycles = if ($cyc -and $cyc.CycleCount -gt 0) { [int]$cyc.CycleCount } else { $null }
+        status = $stText
+    }
+}
+
 [PSCustomObject]@{
     slots_total = $slots
     sticks = $sticks
     gpus = $gpus
     disks = $disks
-    ip = [string]$ip
+    last_boot = $lastBoot
+    power_plan = $pwrPlan
+    activated = $activated
+    tpm_ready = $tpmReady
+    tpm_ver = $tpmVer
+    virt_on = $virtOn
+    bitlocker_c = $blOn
+    net_adapter = $netAdapter
+    net_speed = $netSpeed
+    ip = $ip
+    gateway = $gw
+    dns = $dns
+    mac = $mac
+    battery = $batObj
 } | ConvertTo-Json -Depth 4 -Compress
 "#;
 
@@ -308,7 +510,10 @@ $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notli
 
                 for mut g in p.gpus {
                     for (rdesc, rvram) in &reg_vram {
-                        if g.name.eq_ignore_ascii_case(rdesc) || rdesc.contains(&g.name) || g.name.contains(rdesc) {
+                        if g.name.eq_ignore_ascii_case(rdesc)
+                            || rdesc.contains(&g.name)
+                            || g.name.contains(rdesc)
+                        {
                             g.vram_gb = *rvram;
                             break;
                         }
@@ -326,11 +531,33 @@ $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notli
                         media_type: d.media,
                         health: d.health,
                         size_gb: d.size_gb,
+                        temp_c: d.temp_c,
+                        wear_pct: d.wear_pct,
+                        power_on_hours: d.hours,
                     });
                 }
 
-                if !p.ip.is_empty() {
-                    specs.local_ip = p.ip;
+                specs.last_boot_str = p.last_boot;
+                specs.power_plan = p.power_plan;
+                specs.windows_activated = p.activated;
+                specs.tpm_ready = p.tpm_ready;
+                specs.tpm_version = p.tpm_ver;
+                specs.virtualization_on = p.virt_on;
+                specs.bitlocker_c_on = p.bitlocker_c;
+                specs.net_adapter = p.net_adapter;
+                specs.net_link_speed = p.net_speed;
+                specs.local_ip = p.ip;
+                specs.gateway = p.gateway;
+                specs.dns_servers = p.dns;
+                specs.mac_address = p.mac;
+
+                if let Some(b) = p.battery {
+                    specs.battery = Some(BatterySpec {
+                        charge_pct: b.charge_pct,
+                        health_pct: b.health_pct,
+                        cycles: b.cycles,
+                        status: b.status,
+                    });
                 }
             }
         }
