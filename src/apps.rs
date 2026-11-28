@@ -184,6 +184,11 @@ pub fn scan_all_apps_and_updates(cfg: AppConfig, tx: Sender<BgMessage>, ctx: egu
                     }
                 });
 
+                // HUDI uses its own dedicated SHA-256 self-updater in the sidebar, so skip it from generic app updates
+                if repo.eq_ignore_ascii_case(crate::updater::HUDI_REPO) {
+                    continue;
+                }
+
                 // Replace duplicate registry/winget entry if same app name so we don't list twice
                 let sname = simplify_name(&item.name);
                 installed_map.retain(|k, v| !(k.starts_with("reg:") && simplify_name(&v.name) == sname));
@@ -994,6 +999,8 @@ pub fn run_winget_action(
     let mut last_meaningful_line = String::new();
     let mut installer_log_path: Option<String> = None;
     let mut saw_already_latest = false;
+    let mut saw_no_admin_err = false;
+    let mut saw_diff_tech_err = false;
 
     if let Some(mut stdout) = child.stdout.take() {
         let mut raw_buf = [0u8; 1024];
@@ -1015,6 +1022,8 @@ pub fn run_winget_action(
                             &mut last_meaningful_line,
                             &mut installer_log_path,
                             &mut saw_already_latest,
+                            &mut saw_no_admin_err,
+                            &mut saw_diff_tech_err,
                         );
                     }
                     break;
@@ -1032,6 +1041,8 @@ pub fn run_winget_action(
                                     &mut last_meaningful_line,
                                     &mut installer_log_path,
                                     &mut saw_already_latest,
+                                    &mut saw_no_admin_err,
+                                    &mut saw_diff_tech_err,
                                 );
                                 line_bytes.clear();
                             }
@@ -1046,7 +1057,53 @@ pub fn run_winget_action(
     }
 
     let status = child.wait();
-    let exit_ok = status.map(|s| s.success()).unwrap_or(false);
+    let mut exit_ok = status.map(|s| s.success()).unwrap_or(false);
+
+    // Auto-retry 1: If installer refuses Administrator context (e.g. Spotify), re-run de-elevated as standard user!
+    if !exit_ok && saw_no_admin_err {
+        let _ = tx.send(BgMessage::TaskUpdate {
+            key: key.clone(),
+            stage: format!("🔄 {display_name} necesită rulare fără drepturi de Admin — se reîncearcă automat..."),
+            progress: None,
+            log_line: Some("🔄 Reîncercare automată fără elevare (runas /trustlevel:0x20000)...".into()),
+        });
+        ctx.request_repaint();
+
+        let wg_str = wg.to_string_lossy().to_string();
+        let cmd_line = format!("\"{wg_str}\" {}", args.join(" "));
+        let retry = Command::new("runas.exe")
+            .args(["/trustlevel:0x20000", &cmd_line])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(ro) = retry {
+            if ro.status.success() {
+                exit_ok = true;
+            }
+        }
+    }
+
+    // Auto-retry 2: If installer technology changed (e.g. Synology Drive Client), retry with `--uninstall-previous`!
+    if !exit_ok && saw_diff_tech_err && is_upgrade {
+        let _ = tx.send(BgMessage::TaskUpdate {
+            key: key.clone(),
+            stage: format!("🔄 Tehnologie de instalare schimbată — se reîncearcă cu --uninstall-previous..."),
+            progress: None,
+            log_line: Some("🔄 Reîncercare automată cu --uninstall-previous...".into()),
+        });
+        ctx.request_repaint();
+
+        let mut retry_args = args.clone();
+        retry_args.push("--uninstall-previous");
+        if let Ok(ro) = Command::new(&wg)
+            .args(&retry_args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if ro.status.success() {
+                exit_ok = true;
+            }
+        }
+    }
 
     if exit_ok || saw_already_latest {
         let msg = if saw_already_latest {
@@ -1101,6 +1158,8 @@ fn process_winget_chunk(
     last_meaningful_line: &mut String,
     installer_log_path: &mut Option<String>,
     saw_already_latest: &mut bool,
+    saw_no_admin_err: &mut bool,
+    saw_diff_tech_err: &mut bool,
 ) {
     let raw = String::from_utf8_lossy(bytes);
     let t = raw.trim();
@@ -1133,6 +1192,16 @@ fn process_winget_chunk(
         || low.contains("deja instalat")
     {
         *saw_already_latest = true;
+    }
+    if low.contains("cannot be run from an administrator context")
+        || low.contains("context de administrator")
+    {
+        *saw_no_admin_err = true;
+    }
+    if low.contains("install technology is different")
+        || low.contains("tehnologia de instalare este diferită")
+    {
+        *saw_diff_tech_err = true;
     }
 
     // Capture diagnostic log path without clobbering the actual error message!
@@ -1820,24 +1889,51 @@ pub fn run_github_install_or_update(
     close_running_app_processes(&repo, &display_name, &key, &tx, &ctx);
 
     if low_asset.ends_with(".msi") {
+        // Stop RustDesk Windows service if updating RustDesk so MSI doesn't fail on locked service binary
+        if repo.to_lowercase().contains("rustdesk") {
+            let _ = Command::new("sc.exe")
+                .args(["stop", "RustDesk"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+
+        let msi_log = temp_dir.join(format!("{repo_folder_name}_msi.log"));
         let _ = tx.send(BgMessage::TaskUpdate {
             key: key.clone(),
             stage: format!("⚙ Instalare silențioasă MSI pentru {display_name}..."),
             progress: None,
-            log_line: Some(format!("$ msiexec /i \"{}\" /qn /norestart", dest_file.display())),
+            log_line: Some(format!(
+                "$ msiexec /i \"{}\" /qn /norestart",
+                dest_file.display()
+            )),
         });
         ctx.request_repaint();
         let status = Command::new("msiexec.exe")
-            .args(["/i", &dest_file.to_string_lossy(), "/qn", "/norestart"])
+            .args([
+                "/i",
+                &dest_file.to_string_lossy(),
+                "/qn",
+                "/norestart",
+                "/l*v",
+                &msi_log.to_string_lossy(),
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         let ok = status.map(|s| s.success()).unwrap_or(false);
+        let reason = if !ok {
+            extract_msi_log_reason(&msi_log.to_string_lossy())
+        } else {
+            None
+        };
         let _ = tx.send(BgMessage::TaskFinished {
             key,
             app_name: display_name.clone(),
             success: ok,
             message: if ok {
                 format!("✓ {display_name} {} instalat silențios cu succes!", rel.tag_name)
+            } else if let Some(r) = reason {
+                format!("✗ Instalatorul MSI pentru {display_name} a eșuat: {r}")
             } else {
                 format!("✗ Instalatorul MSI pentru {display_name} a returnat eroare.")
             },
