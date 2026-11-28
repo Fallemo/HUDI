@@ -47,7 +47,17 @@ New-Item -ItemType Directory -Force $appDir, $relDir | Out-Null
 
 $exeOut = Join-Path $appDir 'HUDI.exe'
 Copy-Item $builtExe $exeOut -Force
-Copy-Item $builtExe (Join-Path $root 'HUDI.exe') -Force
+
+$rootExe = Join-Path $root 'HUDI.exe'
+try {
+    Copy-Item $builtExe $rootExe -Force -ErrorAction Stop
+} catch {
+    # Running elevated HUDI.exe cannot be overwritten directly, but Windows allows renaming it!
+    $oldRootExe = Join-Path $root "HUDI.old.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).exe"
+    Move-Item $rootExe $oldRootExe -Force
+    Copy-Item $builtExe $rootExe -Force
+}
+
 Copy-Item (Join-Path $root 'CITESTE-MA.txt') (Join-Path $src 'CITESTE-MA.txt') -Force
 Copy-Item (Join-Path $root 'icon.png') (Join-Path $src 'assets\icon.png') -Force
 

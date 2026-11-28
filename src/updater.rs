@@ -8,6 +8,18 @@ use std::sync::mpsc::Sender;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const HUDI_REPO: &str = "Fallemo/HUDI";
 
+/// Builds an HTTPS-capable `ureq::Agent` backed by Windows native SChannel TLS (`native-tls`).
+pub fn build_https_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(connect_secs))
+        .timeout_read(std::time::Duration::from_secs(read_secs))
+        .user_agent(&format!("HUDI-Updater/{APP_VERSION}"));
+    if let Ok(tls) = native_tls::TlsConnector::new() {
+        builder = builder.tls_connector(std::sync::Arc::new(tls));
+    }
+    builder.build()
+}
+
 /// Cleans up leftover `HUDI.old*.exe` and `HUDI.update.tmp` from a previous self-update.
 pub fn cleanup_old_exe() {
     let Ok(cur_exe) = std::env::current_exe() else {
@@ -52,11 +64,7 @@ struct GhAsset {
 }
 
 pub fn check_self_update() -> Result<Option<SelfUpdateInfo>, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(6))
-        .timeout_read(std::time::Duration::from_secs(10))
-        .user_agent(&format!("HUDI-Updater/{APP_VERSION}"))
-        .build();
+    let agent = build_https_agent(6, 10);
 
     let url = format!("https://api.github.com/repos/{HUDI_REPO}/releases/latest");
     let resp = match agent
@@ -138,11 +146,7 @@ pub fn install_self_update_and_stage(
     };
 
     let tmp_path = dir.join("HUDI.update.tmp");
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(300))
-        .user_agent(&format!("HUDI-Updater/{APP_VERSION}"))
-        .build();
+    let agent = build_https_agent(10, 300);
 
     let resp = match agent.get(&info.exe_url).call() {
         Ok(r) => r,

@@ -1,8 +1,9 @@
-HUDI v1.1.0 — Hardware, Update, Download & Install
+HUDI v1.1.1 — Hardware, Update, Download & Install
 © 2026 Fallen
 
-CE E NOU ÎN 1.1.0
+CE E NOU ÎN 1.1.1
 -----------------
+- Reparat backend-ul HTTPS/TLS (Windows SChannel) pentru interogările GitHub Releases și auto-update-ul HUDI.
 - Închide automat procesele pornite ale aplicației (inclusiv procese din System Tray / helperi precum EpicGamesLauncher, EpicWebHelper, GOG Galaxy, Discord etc.) înainte de update, eliminând erorile MSI 1603 („Application is currently running”).
 - Extrage și afișează automat în Jurnalul Live motivul exact din fișierele log MSI atunci când un instalator raportează o eroare.
 

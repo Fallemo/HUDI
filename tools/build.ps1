@@ -21,7 +21,13 @@ New-Item -ItemType Directory -Force $appDir | Out-Null
 Get-Process -Name 'HUDI' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 150
 
-Copy-Item $builtExe $rootExe -Force
+try {
+    Copy-Item $builtExe $rootExe -Force -ErrorAction Stop
+} catch {
+    $oldRootExe = Join-Path $root "HUDI.old.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).exe"
+    Move-Item $rootExe $oldRootExe -Force
+    Copy-Item $builtExe $rootExe -Force
+}
 Copy-Item $builtExe (Join-Path $appDir 'HUDI.exe') -Force
 Copy-Item (Join-Path $root 'CITESTE-MA.txt') (Join-Path $appDir 'CITESTE-MA.txt') -Force
 

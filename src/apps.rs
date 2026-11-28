@@ -795,11 +795,7 @@ struct GhAssetDto {
 }
 
 pub fn fetch_single_github_release(repo: &str) -> Option<GithubReleaseInfo> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(6))
-        .timeout_read(std::time::Duration::from_secs(10))
-        .user_agent("HUDI-Updater/1.0")
-        .build();
+    let agent = crate::updater::build_https_agent(6, 10);
 
     let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let dto: GhReleaseDto = match agent
@@ -1707,11 +1703,7 @@ pub fn run_github_install_or_update(
     let _ = std::fs::create_dir_all(&temp_dir);
     let dest_file = temp_dir.join(&asset_name);
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(300))
-        .user_agent("HUDI-Updater/1.0")
-        .build();
+    let agent = crate::updater::build_https_agent(10, 300);
 
     let resp = match agent.get(&dl_url).call() {
         Ok(r) => r,
@@ -2066,5 +2058,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn verify_https_live() {
+        let self_upd = crate::updater::check_self_update().expect("HTTPS self-update check failed!");
+        let info = self_upd.expect("Expected Fallemo/HUDI release on GitHub!");
+        println!("LIVE_HUDI_RELEASE: tag={} exe={}", info.tag, info.exe_url);
+
+        let zap = fetch_single_github_release("crmne/zapfast").expect("Expected ZapFast release!");
+        println!("LIVE_ZAPFAST_RELEASE: tag={} asset={:?}", zap.tag_name, zap.asset_name);
     }
 }

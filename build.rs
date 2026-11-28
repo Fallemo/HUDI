@@ -7,6 +7,11 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
 
+    // Only embed requireAdministrator resource manifest in release binary so `cargo test` runs un-elevated!
+    if env::var("PROFILE").as_deref() != Ok("release") {
+        return;
+    }
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let obj_path = out_dir.join("app_res.o");
 
