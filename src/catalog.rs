@@ -189,6 +189,15 @@ pub fn build_github_gems_catalog(custom_repos: &[CustomRepoConfig]) -> Vec<Catal
             "Native Rust launcher for the ArtCraft creative app suite",
             Some("craft-launcher.exe"),
         ),
+        (
+            "sudo-py-dev/reclaim",
+            "Reclaim",
+            "Favorit · Rust Apps",
+            "Featured · Rust Apps",
+            "Recuperare fișiere șterse în Rust nativ, rapid, cu detecție drive-uri și filtre",
+            "Fast native Rust desktop file recovery with drive discovery & filters",
+            Some("reclaim-windows-x86_64.exe"),
+        ),
         // Extra curated anti-bloat GitHub gems
         (
             "woelper/oculante",
