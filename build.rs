@@ -13,6 +13,24 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    if target_env == "msvc" {
+        let res_path = out_dir.join("app.res");
+        let status = Command::new("rc.exe")
+            .args(["/nologo", "/fo"])
+            .arg(&res_path)
+            .arg("app.rc")
+            .status();
+        if let Ok(s) = status {
+            if s.success() && res_path.exists() {
+                println!("cargo:rustc-link-arg-bin=hudi={}", res_path.display());
+                return;
+            }
+        }
+        panic!("Failed to compile app.rc with rc.exe on MSVC target");
+    }
+
     let obj_path = out_dir.join("app_res.o");
 
     let windres_candidates = [

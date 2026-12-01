@@ -1,0 +1,105 @@
+name: Build & Release HUDI (MSVC)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment (rc.exe + link.exe)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build HUDI (Release MSVC)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package HUDI.exe, ZIP & SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content Cargo.toml -Raw
+          $ver = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([0-9.]+)"').Groups[1].Value
+          if (-not $ver) { throw 'Could not read version from Cargo.toml' }
+
+          $builtExe = 'target\x86_64-pc-windows-msvc\release\hudi.exe'
+          $outDir = 'dist'
+          $appDir = Join-Path $outDir 'app'
+          New-Item -ItemType Directory -Force $outDir, $appDir | Out-Null
+
+          $relExe = Join-Path $outDir 'HUDI.exe'
+          Copy-Item $builtExe $relExe -Force
+          Copy-Item $builtExe (Join-Path $appDir 'HUDI.exe') -Force
+
+          foreach ($doc in @('CITESTE-MA.txt', 'README.txt', 'LICENSE')) {
+            if (Test-Path $doc) {
+              Copy-Item $doc (Join-Path $appDir $doc) -Force
+            }
+          }
+
+          # Verify embedded FileVersion & requireAdministrator manifest
+          $fv = (Get-Item $relExe).VersionInfo.FileVersion
+          Write-Host "FileVersion: $fv"
+          if (-not $fv.StartsWith($ver)) {
+            throw "FileVersion ($fv) does not match Cargo.toml version ($ver)!"
+          }
+          $bytes = [IO.File]::ReadAllBytes($relExe)
+          if (-not ([Text.Encoding]::ASCII.GetString($bytes)).Contains('requireAdministrator')) {
+            throw 'HUDI.exe is missing requireAdministrator manifest!'
+          }
+
+          $exeHash = (Get-FileHash $relExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$relExe.sha256", "$exeHash  HUDI.exe`n")
+
+          $zipName = "HUDI-v$ver.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path (Join-Path $appDir '*') -DestinationPath $zipPath -Force
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$zipPath.sha256", "$zipHash  $zipName`n")
+
+          Write-Host "Built HUDI v$ver (MSVC)"
+          Write-Host "EXE SHA-256: $exeHash"
+          Write-Host "ZIP SHA-256: $zipHash"
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HUDI-msvc-v${{ env.VERSION }}
+          path: |
+            dist/HUDI.exe
+            dist/HUDI.exe.sha256
+            dist/HUDI-v*.zip
+            dist/HUDI-v*.zip.sha256
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = "${{ env.VERSION }}"
+          gh release create $tag `
+            dist/HUDI.exe `
+            dist/HUDI.exe.sha256 `
+            "dist/HUDI-v$ver.zip" `
+            "dist/HUDI-v$ver.zip.sha256" `
+            --title "HUDI $ver" `
+            --generate-notes `
+            --latest

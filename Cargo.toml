@@ -31,5 +31,6 @@ windows-sys = { version = "0.59", features = [
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
+# Keep symbols unstripped to reduce antivirus heuristic false positives
+strip = false
 panic = "abort"
