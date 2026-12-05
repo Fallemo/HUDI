@@ -42,7 +42,7 @@
 - **Quick Install (3 Curated Catalogs):**
   - **Common (`winget`):** Browsers, essential utilities, media tools, gaming launchers, and C++/.NET runtimes — batch or single-click silent install, with instant Registry + winget installed detection.
   - **Fallen Suite:** Auto-detects local Fallen apps and tracks updates from GitHub.
-  - **GitHub Gems (+ Custom Repos):** High-performance native/Rust desktop apps (`ZapFast`, `ytm-rs`, `TraceDraw`, `ArtCraft Launcher`, `Reclaim`, `Oculante`, `FanControl`, `LocalSend`, `RustDesk`, `LosslessCut`, `Nilesoft Shell`) + paste any `github.com/owner/repo` URL to track & install its releases.
+  - **GitHub Gems (+ Custom Repos):** High-performance native/Rust desktop apps (`ZapFast`, `ytm-rs`, `TraceDraw`, `ArtCraft Launcher`, `Reclaim`, `BananaV`, `Oculante`, `FanControl`, `LocalSend`, `RustDesk`, `LosslessCut`, `Nilesoft Shell`) + paste any `github.com/owner/repo` URL to track & install its releases.
 - **PC Specs Dashboard:** CPU, Motherboard & BIOS version/date, Platform & Security (`UEFI`, `Secure Boot`, `TPM`, `Virtualization`, `HVCI`, `BitLocker`, `HAGS`), System & Boot (OS install date & age, last restart, uptime, pending reboot, power plan, activation), RAM (total, speed, DDR generation, DIMM slots, per-stick SMBIOS), GPU & monitors (`WxH @ Hz`), NVMe/SSD S.M.A.R.T. (temperature, remaining life %, power-on hours), Network (adapter, link speed, IPv4, Gateway, DNS, MAC), Battery (laptops), plus one-click **Copy Specs**.
 - **Live Console (`Jurnal Live`) & Themes:** Real-time streaming console log, 5 built-in themes (*Aurora*, *Cyber*, *Emerald*, *Ember*, *Nordic Frost*) with optional ambient aurora backdrop, bilingual **Romanian / English** UI, and built-in **SHA-256 verified GitHub self-updater**.
 

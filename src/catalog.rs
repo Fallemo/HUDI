@@ -198,6 +198,15 @@ pub fn build_github_gems_catalog(custom_repos: &[CustomRepoConfig]) -> Vec<Catal
             "Fast native Rust desktop file recovery with drive discovery & filters",
             Some("reclaim-windows-x86_64.exe"),
         ),
+        (
+            "acasoq-web/BananaV",
+            "BananaV",
+            "Favorit · Rust Apps",
+            "Featured · Rust Apps",
+            "Editor video open-source în Rust cu timeline, efecte, OpenFX și VST 3",
+            "Open-source video editor in Rust with track timeline, effects, OpenFX & VST 3",
+            Some("BananaV.exe"),
+        ),
         // Extra curated anti-bloat GitHub gems
         (
             "woelper/oculante",
